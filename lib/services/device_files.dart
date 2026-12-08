@@ -4,6 +4,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
 
 import 'desktop_library.dart';
+import 'safe_write.dart';
 
 /// Android's own Save and Open pickers, for backups and playlists. They let
 /// the user pick any folder (or Google Drive) without a storage permission.
@@ -16,7 +17,22 @@ abstract final class DeviceFiles {
     if (isDesktop) {
       final location = await getSaveLocation(suggestedName: name);
       if (location == null) return false;
-      await File(location.path).writeAsBytes(bytes);
+      final file = File(location.path);
+      try {
+        // Swapped in whole, so a crash midway can't spoil a file being
+        // replaced. Saved beside it under one name, so a crash leaves at
+        // most one leftover there, replaced by the next save.
+        await writeSafely(file, bytes, temp: File('${file.path}.blimp-saving'));
+      } on FileSystemException {
+        // Some folders let a file be written over but not a new one made
+        // beside it (a synced or shared folder, say): written over instead.
+        try {
+          await file.writeAsBytes(bytes, flush: true);
+        } on FileSystemException catch (e) {
+          // The same error Android's picker gives, so callers handle both.
+          throw PlatformException(code: 'file_error', message: e.message);
+        }
+      }
       return true;
     }
     return await _channel.invokeMethod<bool>('save', {'name': name, 'mime': mime, 'bytes': bytes}) ?? false;

@@ -5,8 +5,10 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../services/desktop_window.dart';
 import '../services/home_widgets.dart';
+import '../services/media_library.dart';
 import '../services/music_controller.dart';
 import '../services/open_files.dart';
+import '../services/tag_editor.dart';
 import '../services/update_check.dart';
 import '../theme.dart';
 import '../widgets/mini_player.dart';
@@ -98,6 +100,54 @@ class _AppShellState extends State<AppShell> {
     HomeWidgets.onRequest(_onWidgetRequest);
     _currentTab.addListener(_onTab);
     _checkForUpdate();
+    _repairInterruptedSaves();
+  }
+
+  /// Asks about tag saves cut off when Blimp last closed (see
+  /// [TagEditor.interruptedSaves]): until the edited song is put back, the
+  /// song's file may be cut short. "Not now" asks again next time, as the
+  /// kept copy may be the only whole one.
+  Future<void> _repairInterruptedSaves() async {
+    // Once the library has loaded, which is after Blimp has been allowed to
+    // see music (asked on first launch): without that, nothing can be checked.
+    final music = MusicScope.read(context);
+    await music.ready;
+    final ids = await TagEditor.interruptedSaves();
+    if (ids.isEmpty || !mounted) return;
+    final repaired = <String>[];
+    for (final id in ids) {
+      if (!mounted) return;
+      final name = switch (music.songWithId(id)) {
+        final song? => '“${song.title}”',
+        null => 'a song',
+      };
+      final putBack = await showDialog<bool>(
+        context: context,
+        useRootNavigator: true,
+        barrierDismissible: false,
+        builder: (context) => AlertDialog(
+          title: const Text('A tag save was cut off'),
+          content: Text(
+            'Blimp was closed while saving tags to $name, so the song may be cut short or not play. '
+            'Blimp kept the edited song: put it back to repair it.',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Not now')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Put it back')),
+          ],
+        ),
+      );
+      if (putBack == true && await TagEditor.finishSave(id)) {
+        MediaLibrary.forget(id);
+        repaired.add(name);
+      }
+    }
+    if (repaired.isEmpty || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(repaired.length == 1 ? 'Repaired ${repaired.single}' : 'Repaired ${repaired.length} songs')),
+    );
+    // Read again, so the library shows the saved tags.
+    await music.load();
   }
 
   /// Says so when a newer Blimp is out, with a link to download it.

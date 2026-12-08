@@ -33,6 +33,13 @@ dependencies:
   file_selector: ^1.1.0
   url_launcher: ^6.3.3
 
+# A copy that saves settings on Windows without risking them in a crash; see
+# packages/shared_preferences_windows/BLIMP_CHANGES.md. shared_preferences picks
+# its Windows part itself, so the copy is swapped in here.
+dependency_overrides:
+  shared_preferences_windows:
+    path: packages/shared_preferences_windows
+
 dev_dependencies:
   flutter_test:
     sdk: flutter

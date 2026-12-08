@@ -571,7 +571,7 @@ private class MediaHandler(private val context: Context) {
             val yes = if (cached.exists()) {
                 cached.readText() == "1"
             } else {
-                checkHiRes(id, path!!).also { cached.writeText(if (it) "1" else "0") }
+                checkHiRes(id, path!!).also { cached.writeTextSafely(if (it) "1" else "0") }
             }
             if (yes) hiRes.add(id)
         }
@@ -620,7 +620,7 @@ private class MediaHandler(private val context: Context) {
                 } catch (e: Exception) {
                     null
                 }
-                (read ?: "").also { cached.writeText(it) }
+                (read ?: "").also { cached.writeTextSafely(it) }
             }
             if (type.isNotEmpty()) types["$id"] = type
         }
@@ -641,7 +641,7 @@ private class MediaHandler(private val context: Context) {
         val loudest = levels.max()
         if (loudest <= 0) return null
         val bytes = ByteArray(points) { (levels[it] / loudest * 255).toInt().coerceIn(0, 255).toByte() }
-        cached.writeBytes(bytes)
+        cached.writeSafely(bytes)
         return bytes
     }
 
@@ -670,7 +670,7 @@ private class MediaHandler(private val context: Context) {
             val rms = sqrt(levels.sumOf { it * it } / levels.size)
             if (rms <= 0) null else MEASURED_TARGET_DB - 20 * log10(rms)
         } ?: return null
-        cached.writeText("$gain")
+        cached.writeTextSafely("$gain")
         return gain
     }
 

@@ -61,5 +61,6 @@ build/
 
 # Made by Flutter inside the local packages.
 packages/*/pubspec.lock
+packages/*/android/.gradle/
 packages/*/ios/Flutter/
 packages/*/ios/Runner/

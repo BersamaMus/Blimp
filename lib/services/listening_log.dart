@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
+
+import 'safe_write.dart';
 
 /// Time spent listening to one song, ending at [endedAt].
 ///
@@ -70,23 +73,39 @@ class ListeningLog {
     final dir = await getApplicationSupportDirectory();
     final log = ListeningLog._(File('${dir.path}/listening_log.csv'));
     final file = log._file!;
-    if (!await file.exists()) return log;
-
-    final saved = [for (final line in await file.readAsLines()) ?ListenEvent.decode(line)];
+    final List<ListenEvent> saved;
+    try {
+      if (!await file.exists()) return log;
+      // Lines a crash left half-written (or full of zeros) are just skipped,
+      // rather than losing the rest.
+      final text = utf8.decode(await file.readAsBytes(), allowMalformed: true);
+      saved = [for (final line in const LineSplitter().convert(text)) ?ListenEvent.decode(line)];
+    } on FileSystemException {
+      // In use by something else for a moment, say. New listens are still
+      // saved to it; see [incomplete].
+      log.incomplete = true;
+      return log;
+    }
     final events = compact(saved);
     for (final event in events) {
       log._add(event);
     }
     // Rewritten without the pieces once there are enough to be worth it, so
-    // the log stays quick to load. Written beside it first, then swapped in,
-    // so a crash midway can't lose it.
+    // the log stays quick to load. Swapped in whole, so a crash midway can't
+    // lose it; if it can't be done now, the next launch tries again.
     if (saved.length - events.length >= _compactAfter) {
-      final temp = File('${file.path}.tmp');
-      await temp.writeAsString(events.map((e) => '${e.encode()}\n').join(), flush: true);
-      await temp.rename(file.path);
+      try {
+        await writeStringSafely(file, events.map((e) => '${e.encode()}\n').join());
+      } on FileSystemException {
+        // Left as it was, pieces and all.
+      }
     }
     return log;
   }
+
+  /// Whether the saved listens couldn't be read, so [events] holds only
+  /// those since. A backup made now would leave the rest out.
+  bool incomplete = false;
 
   /// How many pieces merging must save before the file is rewritten.
   static const _compactAfter = 500;
@@ -141,6 +160,7 @@ class ListeningLog {
 
   Future<void> clear() async {
     events.clear();
+    incomplete = false;
     _currentListenMs = 0;
     _currentListenCounted = false;
     final file = _file;
@@ -153,6 +173,7 @@ class ListeningLog {
   /// Replaces every listen with [listens], as when restoring a backup.
   Future<void> replaceWith(List<ListenEvent> listens) async {
     events.clear();
+    incomplete = false;
     _currentListenMs = 0;
     _currentListenCounted = false;
     for (final event in listens) {
@@ -160,6 +181,7 @@ class ListeningLog {
     }
     final file = _file;
     if (file == null) return;
-    await _write(() => file.writeAsString(listens.map((e) => '${e.encode()}\n').join(), flush: true));
+    // Swapped in whole, so a crash midway leaves the old log rather than part of one.
+    await _write(() => writeStringSafely(file, listens.map((e) => '${e.encode()}\n').join()));
   }
 }

@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:path_provider/path_provider.dart';
 
 import 'media_library.dart';
+import 'safe_write.dart';
 
 /// What the sound of a lossless file says about where it came from.
 enum LosslessVerdict {
@@ -261,5 +262,7 @@ class LosslessResults {
     _saved[_keyOf(song)] = [result.verdict.index, result.cutoffHz];
   }
 
-  Future<void> save() async => _file?.writeAsString(jsonEncode(_saved));
+  Future<void> save() async {
+    if (_file case final file?) await writeStringSafely(file, jsonEncode(_saved));
+  }
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/gestures.dart';
@@ -14,6 +15,8 @@ import 'services/home_widgets.dart';
 import 'services/media_controls.dart';
 import 'services/music_controller.dart';
 import 'services/open_files.dart';
+import 'services/safe_write.dart';
+import 'services/settings_repair.dart';
 import 'theme.dart';
 import 'widgets/close_choice.dart';
 import 'widgets/compact_player.dart';
@@ -22,6 +25,11 @@ import 'widgets/window_scale.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Before anything reads settings: a half-saved settings file would
+  // otherwise stop Blimp from ever finishing loading.
+  await repairSettingsFile();
+  // Files a crash left half-saved; cleared in the background.
+  unawaited(removeAppLeftovers());
   if (isDesktop) {
     // just_audio has no player of its own on desktop; media_kit's plays there.
     // mpv opens the next song before this one ends, so albums meant to run

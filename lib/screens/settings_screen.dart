@@ -148,6 +148,8 @@ class PlaybackSettingsScreen extends StatelessWidget {
               subtitle: music.equalizerEnabled ? 'On' : 'Off',
               onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const EqualizerScreen())),
             ),
+          // Whether music keeps playing in the tray once the window is closed.
+          if (Platform.isWindows) const _CloseActionTile(),
         ],
       ),
     );
@@ -717,7 +719,6 @@ class StorageSettingsScreen extends StatelessWidget {
           ),
           const Divider(),
           if (isDesktop) const _MusicFolderTile(),
-          if (Platform.isWindows) const _CloseActionTile(),
           _SettingsTile(
             title: 'Rescan device for music',
             subtitle: loading ? 'Scanning…' : 'Find songs added or removed since the last scan',
@@ -875,6 +876,13 @@ class BackupSettingsScreen extends StatelessWidget {
     final now = DateTime.now();
     String two(int n) => n.toString().padLeft(2, '0');
     final name = 'Blimp backup ${now.year}-${two(now.month)}-${two(now.day)}.json';
+    if (music.listensUnreadable) {
+      // A backup now would quietly leave out every listen.
+      messenger.showSnackBar(
+        const SnackBar(content: Text("Your listening history couldn't be read just now. Restart Blimp and try again.")),
+      );
+      return;
+    }
     try {
       final saved = await DeviceFiles.save(name, 'application/json', utf8.encode(music.createBackup()));
       if (saved) messenger.showSnackBar(const SnackBar(content: Text('Backup saved')));

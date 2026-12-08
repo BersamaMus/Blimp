@@ -11,6 +11,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'media_library.dart';
+import 'safe_write.dart';
 
 /// Whether this is the desktop app, which finds songs by scanning a music
 /// folder instead of asking Android for them.
@@ -270,7 +271,8 @@ abstract final class DesktopLibrary {
     if (loudest <= 0) return null;
     final bytes = Uint8List.fromList([for (final level in levels) (level / loudest * 255).round().clamp(0, 255)]);
     await cached.parent.create(recursive: true);
-    await cached.writeAsBytes(bytes);
+    // A half-saved one would be trusted from then on.
+    await writeSafely(cached, bytes);
     return bytes;
   }
 
@@ -296,7 +298,8 @@ abstract final class DesktopLibrary {
       final original = await Isolate.run(() => _readCover(path));
       final shrunk = original == null ? null : await _shrink(original, size);
       await cached.parent.create(recursive: true);
-      await cached.writeAsBytes(shrunk ?? Uint8List(0));
+      // A half-saved one would be trusted from then on, as a broken cover or none.
+      await writeSafely(cached, shrunk ?? Uint8List(0));
     }
     // Empty means it was looked for before and has none.
     return await cached.length() == 0 ? null : cached;
@@ -364,6 +367,21 @@ abstract final class DesktopLibrary {
   /// Bump when [_read] learns something new, so files are read afresh.
   static const _cacheVersion = 3;
 
+  /// Added to a song's name for the edited copy [TagEditor] makes beside it,
+  /// before it takes the song's place.
+  static const editSuffix = '.blimp-edit';
+
+  /// Removes an edited copy left beside a song when Blimp was closed or the
+  /// PC lost power mid-save (the song itself is as it was). Only old ones,
+  /// so a save still going on isn't disturbed.
+  static void _removeLeftoverEdit(File file) {
+    try {
+      if (DateTime.now().difference(file.statSync().modified) > const Duration(hours: 1)) file.deleteSync();
+    } on FileSystemException {
+      // In use or already gone: the next scan tries again.
+    }
+  }
+
   static Future<List<Map<String, Object?>>> _scan(String root, String cachePath) async {
     final cacheFile = File(cachePath);
     // path -> {modified, size, song}; files unchanged since are not re-read.
@@ -394,6 +412,8 @@ abstract final class DesktopLibrary {
         if (name.startsWith('.') || name == '__MACOSX') continue;
         if (entry is Directory) {
           pending.add(entry);
+        } else if (entry is File && name.endsWith(editSuffix)) {
+          _removeLeftoverEdit(entry);
         } else if (entry is File && _extensions.contains(_extension(name))) {
           try {
             final stat = entry.statSync();
@@ -432,7 +452,8 @@ abstract final class DesktopLibrary {
 
     try {
       cacheFile.parent.createSync(recursive: true);
-      cacheFile.writeAsStringSync(
+      writeStringSafelySync(
+        cacheFile,
         jsonEncode({
           'version': _cacheVersion,
           'files': {

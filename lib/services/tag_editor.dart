@@ -86,7 +86,7 @@ abstract final class TagEditor {
     if (isDesktop) {
       final path = song.path;
       if (path == null) throw const TagEditException("Couldn't find the song's file.");
-      final edited = '$path.blimp-edit';
+      final edited = '$path${DesktopLibrary.editSuffix}';
       await _edit(path, edited, changes, mp3: mp3);
       try {
         final date = keepDate ? await File(path).lastModified() : null;
@@ -112,11 +112,45 @@ abstract final class TagEditor {
     } finally {
       await _delete(copy);
     }
-    final saved = await MediaLibrary.writeWithAccess(
-      () => _filesChannel.invokeMethod<bool>('writeSong', {'id': song.id, 'path': edited}),
-    );
-    await _delete(edited);
-    return saved;
+    try {
+      return await MediaLibrary.writeWithAccess(
+        () => _filesChannel.invokeMethod<bool>('writeSong', {'id': song.id, 'path': edited}),
+      );
+    } on PlatformException catch (e) {
+      if (e.code != 'save_interrupted') rethrow;
+      // Writing had begun when it failed, so the song may be cut short.
+      // Blimp kept the edited song and offers to put it back next launch.
+      throw const TagEditException(
+        "Couldn't finish saving, so the song may not play properly. "
+        'Next time Blimp opens, it offers to repair it.',
+      );
+    } finally {
+      await _delete(edited);
+    }
+  }
+
+  /// On a phone, Android only lets Blimp write over a song's file, so if the
+  /// phone died or Android closed Blimp while tags were being saved, the song
+  /// may be cut short. Blimp keeps the edited copy until it's all written;
+  /// these are the songs it still has one for, to ask about putting back.
+  static Future<List<int>> interruptedSaves() async {
+    if (!Platform.isAndroid) return const [];
+    try {
+      return await _filesChannel.invokeListMethod<int>('interruptedSaves') ?? const [];
+    } on PlatformException {
+      return const [];
+    }
+  }
+
+  /// Writes the kept copy (see [interruptedSaves]) over the song's file.
+  /// Android asks the user first; false if they said no or it couldn't be done.
+  static Future<bool> finishSave(int songId) async {
+    try {
+      return await MediaLibrary.writeWithAccess(() => _filesChannel.invokeMethod<bool>('finishSave', {'id': songId}));
+    } on PlatformException {
+      // Failed partway again: the copy is still kept, and asked about next time.
+      return false;
+    }
   }
 
   static Future<void> _delete(String path) async {
@@ -154,6 +188,15 @@ abstract final class TagEditor {
         final check = readMetadata(File(target));
         if (changes.title case final title? when title.isNotEmpty && check.title != title) {
           throw const TagEditException("Couldn't save the tags in this file.");
+        }
+        // Onto the disk before it takes the song's place. Otherwise, after a
+        // power cut, the swap could be kept but not what was written, and
+        // the song would be lost.
+        final written = File(target).openSync(mode: FileMode.append);
+        try {
+          written.flushSync();
+        } finally {
+          written.closeSync();
         }
         return null;
       } on TagEditException catch (e) {

@@ -1,17 +1,25 @@
 package com.blimp.app
 
+import android.Manifest
 import android.app.Activity
 import android.app.RecoverableSecurityException
 import android.content.ContentUris
 import android.content.Intent
 import android.content.IntentSender
+import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -62,7 +70,20 @@ class MainActivity : AudioServiceActivity() {
                         runOnUiThread { result.error("file_error", e.message, null) }
                     }
                 }
-                "writeSong" -> writeSong(call.argument<Number>("id")!!.toLong(), call.argument<String>("path")!!, result)
+                "writeSong" -> writeSong(call.argument<Number>("id")!!.toLong(), File(call.argument<String>("path")!!), result)
+                "interruptedSaves" -> fileExecutor.execute {
+                    try {
+                        val ids = interruptedSaves()
+                        runOnUiThread { result.success(ids) }
+                    } catch (e: Exception) {
+                        runOnUiThread { result.error("file_error", e.message, null) }
+                    }
+                }
+                "finishSave" -> {
+                    val id = call.argument<Number>("id")!!.toLong()
+                    val pending = File(pendingSaves, "$id")
+                    if (pending.exists()) writeSong(id, pending, result) else result.success(true)
+                }
                 "trashSongs" -> trashSongs(call.argument<List<Number>>("ids")!!.map { it.toLong() }, result)
                 else -> result.notImplemented()
             }
@@ -161,24 +182,51 @@ class MainActivity : AudioServiceActivity() {
     }
 
     /**
-     * Puts the edited copy at [path] in place of the song's file, then has
+     * Where an edited song waits while it's written over the song's file.
+     * Android only lets the app write over a song's file, not swap a new one
+     * in, so if the phone dies or Android closes Blimp midway, the song is
+     * left cut short. The edited copy is kept here, named by the song's id,
+     * until it's all written, so the next launch can finish the job (see
+     * [interruptedSaves]). Not in the cache, which Android may clear.
+     */
+    private val pendingSaves get() = File(filesDir, "pending_saves").apply { mkdirs() }
+
+    /**
+     * Puts the edited copy at [source] in place of the song's file, then has
      * Android read its tags again. Answers false if the user said no.
      */
-    private fun writeSong(id: Long, path: String, result: MethodChannel.Result) {
+    private fun writeSong(id: Long, source: File, result: MethodChannel.Result) {
         val uri = songUri(id)
+        val pending = File(pendingSaves, "$id")
         fun write() {
             fileExecutor.execute {
+                var started = false
                 try {
-                    // "wt" empties the file first, as the copy may be shorter.
-                    contentResolver.openOutputStream(uri, "wt")!!.use { out ->
-                        File(path).inputStream().use { it.copyTo(out) }
+                    // Opened first, as that's where Android says no, before
+                    // anything is moved or changed.
+                    val descriptor = contentResolver.openFileDescriptor(uri, "rw")!!
+                    ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { out ->
+                        if (source != pending) keepSafe(source, pending)
+                        started = true
+                        val size = pending.inputStream().use { it.copyTo(out) }
+                        // Cut to length, as the edited song may be shorter.
+                        out.channel.truncate(size)
+                        out.fd.sync()
                     }
-                    File(path).delete()
+                    pending.delete()
                     rescan(id) { runOnUiThread { result.success(true) } }
-                } catch (e: SecurityException) {
-                    runOnUiThread { onSecurityException(e, result) { write() } }
                 } catch (e: Exception) {
-                    runOnUiThread { result.error("file_error", e.message, null) }
+                    runOnUiThread {
+                        when {
+                            // Writing had begun, so the song may be cut short.
+                            // The edited copy stays in [pendingSaves] for the
+                            // next launch to put back; Dart says so.
+                            started -> result.error("save_interrupted", e.message, null)
+                            e is SecurityException -> onSecurityException(e, result) { write() }
+                            // Nothing was changed.
+                            else -> result.error("file_error", e.message, null)
+                        }
+                    }
                 }
             }
         }
@@ -189,6 +237,112 @@ class MainActivity : AudioServiceActivity() {
         } else {
             write()
         }
+    }
+
+    /**
+     * Moves the edited copy at [from] to [to] in [pendingSaves], and makes
+     * sure the move is on the storage before the song is written over: a
+     * power cut could otherwise undo the move and lose track of it.
+     */
+    private fun keepSafe(from: File, to: File) {
+        if (!from.renameTo(to)) {
+            // Somewhere else on the storage: copied instead, under another
+            // name until it's whole, so a copy cut short is never taken for
+            // the edited song and put back over a good one.
+            val temp = File(to.parentFile, "${to.name}.tmp")
+            try {
+                FileOutputStream(temp).use { out ->
+                    from.inputStream().use { it.copyTo(out) }
+                    out.fd.sync()
+                }
+                if (!temp.renameTo(to)) throw IOException("Couldn't keep the edited song")
+            } catch (e: Exception) {
+                temp.delete()
+                throw e
+            }
+            from.delete()
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                FileChannel.open(to.parentFile!!.toPath(), StandardOpenOption.READ).use { it.force(true) }
+            } catch (e: Exception) {
+                // Some storage can't be asked; the move is very likely there anyway.
+            }
+        }
+    }
+
+    /**
+     * The songs whose tag saves were cut off (see [pendingSaves]), for the
+     * user to be asked about. A save that did finish before Blimp closed is
+     * just tidied away. The kept copy may be the only whole one, so it's only
+     * thrown away when its song is surely gone.
+     */
+    private fun interruptedSaves(): List<Long> {
+        // Without access to music, songs can't be found or compared: asked
+        // about another time.
+        if (!canReadMusic()) return emptyList()
+        val ids = mutableListOf<Long>()
+        for (file in pendingSaves.listFiles().orEmpty()) {
+            val id = file.name.toLongOrNull()
+            when {
+                // A copy cut short on its way in (see [keepSafe]): never whole.
+                id == null -> file.delete()
+                songExists(id) -> if (sameContents(songUri(id), file)) file.delete() else ids.add(id)
+                // Not in the library: deleted, or not found again yet (just
+                // after a restart, say). Kept a while in case it comes back.
+                System.currentTimeMillis() - file.lastModified() > KEEP_MISSING_MS -> file.delete()
+            }
+        }
+        return ids
+    }
+
+    private fun canReadMusic(): Boolean = checkSelfPermission(
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        },
+    ) == PackageManager.PERMISSION_GRANTED
+
+    private fun songExists(id: Long): Boolean =
+        contentResolver.query(songUri(id), arrayOf(MediaStore.Audio.Media._ID), null, null, null)?.use {
+            it.count > 0
+        } ?: false
+
+    /**
+     * Whether the song at [uri] is byte for byte [file]. Sizes first, as a
+     * cut-short song differs there; then a block at a time.
+     */
+    private fun sameContents(uri: Uri, file: File): Boolean = try {
+        val descriptor = contentResolver.openFileDescriptor(uri, "r")!!
+        ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { song ->
+            descriptor.statSize == file.length() && file.inputStream().use { copy -> sameStreams(song, copy) }
+        }
+    } catch (e: Exception) {
+        // Can't read the song: it may well be the damaged one.
+        false
+    }
+
+    private fun sameStreams(a: InputStream, b: InputStream): Boolean {
+        val blockA = ByteArray(BLOCK)
+        val blockB = ByteArray(BLOCK)
+        while (true) {
+            val read = readBlock(a, blockA)
+            if (read != readBlock(b, blockB)) return false
+            if (read == 0) return true
+            for (i in 0 until read) if (blockA[i] != blockB[i]) return false
+        }
+    }
+
+    /** Fills [block] from [input] as far as it goes; how much it got. */
+    private fun readBlock(input: InputStream, block: ByteArray): Int {
+        var total = 0
+        while (total < block.size) {
+            val read = input.read(block, total, block.size - total)
+            if (read < 0) break
+            total += read
+        }
+        return total
     }
 
     /**
@@ -334,6 +488,11 @@ class MainActivity : AudioServiceActivity() {
     private companion object {
         const val PICK_FILE = 4201
         const val CONSENT = 4202
+
+        /** How long a kept copy waits for its song to be found again. */
+        const val KEEP_MISSING_MS = 30L * 24 * 60 * 60 * 1000
+
+        const val BLOCK = 64 * 1024
         const val MAX_FILE = 64 * 1024 * 1024
     }
 }

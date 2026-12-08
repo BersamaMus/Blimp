@@ -315,7 +315,12 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
       } on Object {
         // No folder to keep them in: lyrics just aren't looked for.
       }
-      _log = await ListeningLog.open();
+      try {
+        _log = await ListeningLog.open();
+      } on Object {
+        // No folder to keep it in: listens aren't recorded this time, rather
+        // than the library never loading. Backups wait; see [listensUnreadable].
+      }
       await load();
     } finally {
       // Whatever happened, nothing waiting on startup waits forever.
@@ -1099,6 +1104,11 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
     _fadeKey,
     _smartPlaylistsKey,
   ];
+
+  /// Whether the listening history couldn't be read this time (see
+  /// [ListeningLog.incomplete]). A backup then would quietly leave it out,
+  /// so Settings says to restart Blimp first.
+  bool get listensUnreadable => _log?.incomplete ?? true;
 
   /// A backup of everything the user has made and set, as a file's text.
   String createBackup() {

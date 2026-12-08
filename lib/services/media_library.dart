@@ -557,10 +557,14 @@ class MediaLibrary {
   /// Runs [change], a change to songs' files on Android. Android 9 and older
   /// need the storage permission for it, so if it was turned down for want
   /// of that, asks for it and tries again. False if it wasn't done.
+  ///
+  /// A change that failed partway (a tag save, "save_interrupted")
+  /// is passed on, as the song may be damaged and the user needs telling.
   static Future<bool> writeWithAccess(Future<bool?> Function() change) async {
     try {
       return await change() ?? false;
     } on PlatformException catch (e) {
+      if (e.code == 'save_interrupted') rethrow;
       if (e.code != 'permission' || !(await Permission.storage.request()).isGranted) return false;
       try {
         return await change() ?? false;
