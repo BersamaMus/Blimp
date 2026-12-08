@@ -321,7 +321,10 @@ class _VisualizerViewState extends State<VisualizerView> with SingleTickerProvid
                 children: [
                   Positioned.fill(
                     child: RepaintBoundary(
-                      child: CustomPaint(size: Size.infinite, painter: _VisualizerPainter(_signal, style)),
+                      child: CustomPaint(
+                        size: Size.infinite,
+                        painter: _VisualizerPainter(_signal, style, MediaQuery.devicePixelRatioOf(context)),
+                      ),
                     ),
                   ),
                   Align(
@@ -725,10 +728,31 @@ class _StylePicker extends StatelessWidget {
 }
 
 class _VisualizerPainter extends CustomPainter {
-  _VisualizerPainter(this.signal, this.style) : super(repaint: signal);
+  _VisualizerPainter(this.signal, this.style, this.pixelRatio) : super(repaint: signal);
 
   final _Signal signal;
   final VisualizerStyle style;
+
+  /// Screen pixels per logical pixel, so bar edges can land on whole pixels.
+  final double pixelRatio;
+
+  /// The share of each bar's slot left as a gap. It's what a phone shows,
+  /// kept the same at any width, so a wider view gets wider gaps too and the
+  /// bars stay apart instead of merging into a block.
+  static const _gapShare = 0.38;
+
+  /// The left and right edges of bar [i] of [count] across [width], on whole
+  /// screen pixels. On a PC screen at 100% a bar is only a few pixels wide,
+  /// and edges falling between pixels blur, so some bars look fatter than
+  /// others and gaps go grey. Phones have pixels to spare and look the same.
+  (double, double) _barEdges(int i, int count, double width) {
+    final slot = width / count;
+    final gap = slot * _gapShare;
+    final barWidth = (width - gap * (count - 1)) / count;
+    double snap(double x) => (x * pixelRatio).roundToDouble() / pixelRatio;
+    final left = snap(i * (barWidth + gap));
+    return (left, max(left + 1 / pixelRatio, snap(i * (barWidth + gap) + barWidth)));
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -787,8 +811,6 @@ class _VisualizerPainter extends CustomPainter {
 
   /// Bass on the left, treble on the right, rising from the bottom.
   void _paintBars(Canvas canvas, Size size) {
-    const gap = 1.5;
-    final width = (size.width - gap * (_fineBandCount - 1)) / _fineBandCount;
     final bottom = size.height * 0.9;
     final maxHeight = size.height * 0.8;
     final paint = Paint()
@@ -798,15 +820,15 @@ class _VisualizerPainter extends CustomPainter {
         colors: [signal.low, signal.high],
       ).createShader(Rect.fromLTWH(0, bottom - maxHeight, size.width, maxHeight));
     final reflection = Paint()..color = signal.low.withValues(alpha: 0.18);
-    final radius = Radius.circular(min(width / 2, 4));
     for (var i = 0; i < _fineBandCount; i++) {
-      final left = i * (width + gap);
+      final (left, right) = _barEdges(i, _fineBandCount, size.width);
+      final radius = Radius.circular(min((right - left) / 2, 4));
       final height = max(4.0, signal.fineBands[i] * maxHeight);
       canvas.drawRRect(
-        RRect.fromLTRBAndCorners(left, bottom - height, left + width, bottom, topLeft: radius, topRight: radius),
+        RRect.fromLTRBAndCorners(left, bottom - height, right, bottom, topLeft: radius, topRight: radius),
         paint,
       );
-      canvas.drawRect(Rect.fromLTWH(left, bottom + 4, width, height * 0.08), reflection);
+      canvas.drawRect(Rect.fromLTRB(left, bottom + 4, right, bottom + 4 + height * 0.08), reflection);
     }
   }
 
@@ -814,19 +836,17 @@ class _VisualizerPainter extends CustomPainter {
   /// above and below a centre line.
   void _paintMirror(Canvas canvas, Size size) {
     const half = _fineBandCount ~/ 2;
-    const gap = 1.5;
-    final width = (size.width - gap * (half * 2 - 1)) / (half * 2);
     final centerY = size.height / 2;
     final maxHeight = size.height * 0.4;
     final paint = Paint();
-    final radius = Radius.circular(min(width / 2, 4));
     for (var i = 0; i < half; i++) {
       final level = max(signal.fineBands[i * 2], signal.fineBands[i * 2 + 1]);
       final height = max(3.0, level * maxHeight);
       paint.color = _colorAt(i / (half - 1));
       for (final column in [half - 1 - i, half + i]) {
-        final left = column * (width + gap);
-        canvas.drawRRect(RRect.fromLTRBR(left, centerY - height, left + width, centerY + height, radius), paint);
+        final (left, right) = _barEdges(column, half * 2, size.width);
+        final radius = Radius.circular(min((right - left) / 2, 4));
+        canvas.drawRRect(RRect.fromLTRBR(left, centerY - height, right, centerY + height, radius), paint);
       }
     }
   }
@@ -1073,7 +1093,8 @@ class _VisualizerPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_VisualizerPainter old) => old.style != style || old.signal != signal;
+  bool shouldRepaint(_VisualizerPainter old) =>
+      old.style != style || old.signal != signal || old.pixelRatio != pixelRatio;
 }
 
 /// The Radial style's circle at rest, before [_Signal.radialSwell].
